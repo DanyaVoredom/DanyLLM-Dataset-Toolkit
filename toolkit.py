@@ -5,6 +5,7 @@ import random
 import re
 import unicodedata
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 
@@ -71,6 +72,20 @@ def normalize(row):
     return result
 
 
+def dedup_key(row):
+    """Canonicalize validated call references without changing output data."""
+    canonical = deepcopy(row)
+    ids = {}
+    for message in canonical["messages"]:
+        for call in message.get("tool_calls", []):
+            original = call["id"]
+            ids[original] = f"call_{len(ids)}"
+            call["id"] = ids[original]
+        if message["role"] == "tool":
+            message["tool_call_id"] = ids[message["tool_call_id"]]
+    return json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def language_matches(row, language):
     if language == "any":
         return True
@@ -112,7 +127,7 @@ def prepare(paths, max_chars=0, language="any", near_threshold=0):
             if max_chars and len(canonical) > max_chars:
                 stats["too_long"] += 1
                 continue
-            digest = hashlib.sha256(canonical.encode()).digest()
+            digest = hashlib.sha256(dedup_key(row).encode()).digest()
             if digest in seen:
                 stats["duplicate"] += 1
                 continue

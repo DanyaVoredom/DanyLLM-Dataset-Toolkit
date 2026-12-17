@@ -32,3 +32,10 @@ class ToolkitTests(unittest.TestCase):
             {"role": "assistant", "content": "12"},
         ]}
         self.assertEqual(normalize(row), row)
+
+    def test_language_and_shingles(self):
+        from toolkit import language_matches, shingles
+        row = {"messages": [{"role":"user","content":"Привет как дела сегодня"}, {"role":"assistant","content":"Сегодня всё хорошо и я могу помочь тебе с вопросом"}]}
+        self.assertTrue(language_matches(row, "ru"))
+        self.assertFalse(language_matches(row, "en"))
+        self.assertTrue(shingles(row))

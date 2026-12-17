@@ -2,7 +2,10 @@ import argparse
 import hashlib
 import json
 import random
+import re
+import unicodedata
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 
@@ -69,10 +72,49 @@ def normalize(row):
     return result
 
 
-def prepare(paths, max_chars=0):
+def dedup_key(row):
+    """Canonicalize validated call references without changing output data."""
+    canonical = deepcopy(row)
+    ids = {}
+    for message in canonical["messages"]:
+        for call in message.get("tool_calls", []):
+            original = call["id"]
+            ids[original] = f"call_{len(ids)}"
+            call["id"] = ids[original]
+        if message["role"] == "tool":
+            message["tool_call_id"] = ids[message["tool_call_id"]]
+    return json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def language_matches(row, language):
+    if language == "any":
+        return True
+    text = " ".join(m.get("content") or "" for m in row["messages"]
+                    if m["role"] in {"user", "assistant"})
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return False
+    script = "CYRILLIC" if language == "ru" else "LATIN"
+    return sum(script in unicodedata.name(c, "") for c in letters) / len(letters) >= 0.5
+
+
+def shingles(row):
+    # Keep tool schemas and calls out of fuzzy matching to avoid merging
+    # distinct tool examples with similar prose.
+    if "tools" in row or any(m["role"] == "tool" or m.get("tool_calls") for m in row["messages"]):
+        return set()
+    words = re.findall(r"\w+", " ".join(m["role"] + " " + (m.get("content") or "")
+                       for m in row["messages"]).casefold())
+    if len(words) < 12:
+        return set()
+    return set(zip(words, words[1:], words[2:]))
+
+
+def prepare(paths, max_chars=0, language="any", near_threshold=0):
     stats = Counter()
     seen = set()
     rows = []
+    fuzzy = []
     for path in paths:
         for raw in load(path):
             stats["input"] += 1
@@ -85,10 +127,20 @@ def prepare(paths, max_chars=0):
             if max_chars and len(canonical) > max_chars:
                 stats["too_long"] += 1
                 continue
-            digest = hashlib.sha256(canonical.encode()).digest()
+            digest = hashlib.sha256(dedup_key(row).encode()).digest()
             if digest in seen:
                 stats["duplicate"] += 1
                 continue
+            if not language_matches(row, language):
+                stats["language_filtered"] += 1
+                continue
+            if near_threshold:
+                grams = shingles(row)
+                if grams and any(len(grams & old) / len(grams | old) >= near_threshold for old in fuzzy):
+                    stats["near_duplicate"] += 1
+                    continue
+                if grams:
+                    fuzzy.append(grams)
             seen.add(digest)
             rows.append(row)
             stats["accepted"] += 1
@@ -102,10 +154,14 @@ def main():
     p.add_argument("--eval-ratio", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-chars", type=int, default=0)
+    p.add_argument("--language", choices=["any", "ru", "en"], default="any")
+    p.add_argument("--near-threshold", type=float, default=0,
+                   help="Optional trigram Jaccard threshold; quadratic runtime")
+    p.add_argument("--version", action="version", version="0.2.0-beta")
     a = p.parse_args()
-    if not 0 <= a.eval_ratio < 1 or a.max_chars < 0:
+    if not 0 <= a.eval_ratio < 1 or a.max_chars < 0 or not 0 <= a.near_threshold <= 1:
         p.error("invalid ratio or character limit")
-    rows, stats = prepare(a.inputs, a.max_chars)
+    rows, stats = prepare(a.inputs, a.max_chars, a.language, a.near_threshold)
     random.Random(a.seed).shuffle(rows)
     n = int(len(rows) * a.eval_ratio)
     a.output.mkdir(parents=True, exist_ok=False)
